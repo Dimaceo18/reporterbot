@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+ # -*- coding: utf-8 -*-
 
 import os
 import re
@@ -7,6 +7,7 @@ import logging
 import sys
 import tempfile
 import subprocess
+import shutil
 from io import BytesIO
 from typing import Optional, List
 import traceback
@@ -46,14 +47,6 @@ from PIL import Image, ImageDraw, ImageFont, ImageEnhance
 from telegram import Bot, Update, InputMediaPhoto, InputMediaVideo
 from telegram.ext import Application, MessageHandler, filters, ContextTypes, CommandHandler
 
-try:
-    from moviepy import VideoFileClip
-except ImportError:
-    try:
-        from moviepy.video.io.VideoFileClip import VideoFileClip
-    except:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "moviepy==1.0.3"])
-        from moviepy.video.io.VideoFileClip import VideoFileClip
 
 from openai import OpenAI
 
@@ -451,60 +444,77 @@ def process_video_frame(frame: np.ndarray, title_text: str) -> np.ndarray:
         logger.error(f"❌ Ошибка обработки кадра: {e}")
         return frame
 
+def make_video_overlay(title_text: str, path: str):
+    """Прозрачная плашка для видео: градиент и заголовок ЧП ВМ."""
+    overlay = Image.new("RGBA", (TARGET_W, TARGET_H), (0, 0, 0, 0))
+    alpha = Image.new("L", (TARGET_W, TARGET_H), 0)
+    gradient_h = int(TARGET_H * CHP_GRADIENT_PCT)
+    for y in range(gradient_h):
+        opacity = int(220 * y / max(1, gradient_h - 1))
+        ImageDraw.Draw(alpha).line((0, TARGET_H - gradient_h + y, TARGET_W, TARGET_H - gradient_h + y), fill=opacity)
+    overlay.paste(Image.new("RGBA", (TARGET_W, TARGET_H), (0, 0, 0, 255)), (0, 0), alpha)
+    draw = ImageDraw.Draw(overlay)
+    margin_x = int(TARGET_W * 0.06)
+    margin_bottom = int(TARGET_H * 0.08)
+    text = (clean_title_for_card(title_text) or "Без заголовка").upper()
+    font, lines, heights, spacing, total_h = fit_text_block(
+        draw, text, TARGET_W - 2 * margin_x,
+        int(TARGET_H * MN_TITLE_ZONE_PCT), max_lines=6,
+        start_size=int(TARGET_H * 0.11), min_size=16
+    )
+    line_height = font.size
+    y = TARGET_H - margin_bottom - (len(lines) * line_height + (len(lines) - 1) * 2)
+    for line in lines:
+        draw.text((margin_x, y), line, font=font, fill=(255, 255, 255, 255))
+        y += line_height + 2
+    overlay.save(path, "PNG")
+
+
 def process_video_bytes(video_bytes: bytes, title_text: str) -> BytesIO:
-    temp_input = None
-    temp_output = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as f:
+    """FFmpeg: однократное наложение PNG, H.264/AAC, MP4 faststart."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("FFmpeg не установлен. Добавьте ffmpeg в Dockerfile.")
+    with tempfile.TemporaryDirectory(prefix="chp_video_") as folder:
+        source = os.path.join(folder, "source.mp4")
+        overlay = os.path.join(folder, "overlay.png")
+        result = os.path.join(folder, "ready.mp4")
+        with open(source, "wb") as f:
             f.write(video_bytes)
-            temp_input = f.name
-        with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as f:
-            temp_output = f.name
-        logger.info(f"📹 Загрузка видео...")
-        video = VideoFileClip(temp_input)
-        logger.info(f"📹 Видео загружено: {video.duration}с, {video.size}")
-        def process_frame(frame):
-            return process_video_frame(frame, title_text)
-        processed_video = video.fl_image(process_frame)
-        if video.audio is not None:
-            try:
-                processed_video = processed_video.set_audio(video.audio)
-                logger.info(f"✅ Оригинальное аудио сохранено")
-            except Exception as e:
-                logger.error(f"❌ Ошибка сохранения аудио: {e}")
-        processed_video.write_videofile(
-            temp_output,
-            codec='libx264',
-            audio_codec='aac',
-            fps=video.fps,
-            bitrate='5000k',
-            threads=4,
-            preset='medium',
-            logger=None
-        )
-        video.close()
-        processed_video.close()
-        with open(temp_output, 'rb') as f:
-            result_bytes = f.read()
-        logger.info(f"✅ Видео обработано! Размер: {len(result_bytes) / (1024*1024):.2f} MB")
-        output = BytesIO()
-        output.write(result_bytes)
+        make_video_overlay(title_text, overlay)
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", source, "-loop", "1", "-i", overlay,
+            "-filter_complex",
+            f"[0:v]scale={TARGET_W}:{TARGET_H}:force_original_aspect_ratio=increase,"
+            f"crop={TARGET_W}:{TARGET_H},setsar=1,eq=brightness=-0.05[base];"
+            "[base][1:v]overlay=0:0:shortest=1:format=auto,format=yuv420p[out]",
+            "-map", "[out]", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", "-shortest", result
+        ]
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        if completed.returncode != 0 or not os.path.isfile(result) or os.path.getsize(result) == 0:
+            raise RuntimeError("FFmpeg: " + completed.stderr[-700:])
+        with open(result, "rb") as f:
+            output = BytesIO(f.read())
+        output.name = "CHP_VM_video.mp4"
         output.seek(0)
         return output
-    except Exception as e:
-        logger.error(f"❌ Ошибка при обработке видео: {e}")
-        traceback.print_exc()
-        output = BytesIO(video_bytes)
-        output.seek(0)
-        return output
-    finally:
-        try:
-            if temp_input and os.path.exists(temp_input):
-                os.unlink(temp_input)
-            if temp_output and os.path.exists(temp_output):
-                os.unlink(temp_output)
-        except:
-            pass
+
+
+async def send_downloadable_video(message, bot, processed: BytesIO, caption: str = ""):
+    """Отправляет файл в личный чат, чтобы MP4 можно было сохранить."""
+    if not message or message.chat.type != "private":
+        return
+    data = BytesIO(processed.getvalue())
+    data.name = "CHP_VM_video.mp4"
+    await bot.send_document(
+        chat_id=message.chat.id, document=data,
+        filename="CHP_VM_video.mp4",
+        caption="📥 Готовое оформленное видео MP4. Нажмите на файл, чтобы скачать.",
+        read_timeout=120, write_timeout=120
+    )
 
 # ==================== СКАЧИВАНИЕ МЕДИА ====================
 
@@ -723,7 +733,7 @@ async def handle_approval_reply(update: Update, context: ContextTypes.DEFAULT_TY
         elif selected.get("video_file_id"):
             video_bytes = await download_media(context.bot, selected["video_file_id"])
             if video_bytes:
-                processed = process_video_bytes(video_bytes, extract_title_from_text(shortened))
+                processed = await asyncio.to_thread(process_video_bytes, video_bytes, extract_title_from_text(shortened))
                 await context.bot.send_video(
                     chat_id=TARGET_CHANNEL_ID,
                     video=BytesIO(processed.getvalue()),
@@ -913,7 +923,7 @@ async def cmd_publish_last(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif selected.get("video_file_id"):
             video_bytes = await download_media(context.bot, selected["video_file_id"])
             if video_bytes:
-                processed = process_video_bytes(video_bytes, extract_title_from_text(shortened))
+                processed = await asyncio.to_thread(process_video_bytes, video_bytes, extract_title_from_text(shortened))
                 await context.bot.send_video(
                     chat_id=TARGET_CHANNEL_ID,
                     video=BytesIO(processed.getvalue()),
@@ -985,7 +995,7 @@ async def process_media_group(media_group_id: str, context: ContextTypes.DEFAULT
             logger.info(f"📹 Обработка первого видео из группы")
             video_bytes = await download_media(bot, first_media["file_id"])
             if video_bytes:
-                processed_first = process_video_bytes(video_bytes, title)
+                processed_first = await asyncio.to_thread(process_video_bytes, video_bytes, title)
                 first_media["processed_data"] = processed_first
         media_group = []
         caption = text[:1024] if text else ""
@@ -1031,6 +1041,8 @@ async def process_media_group(media_group_id: str, context: ContextTypes.DEFAULT
             elif media["type"] == "video":
                 media_group.append(InputMediaVideo(media=media["file_id"]))
         if media_group:
+            if message.chat.type == "private" and first_media["type"] == "video" and processed_first:
+                await send_downloadable_video(message, bot, processed_first, caption)
             await bot.send_media_group(
                 chat_id=TARGET_CHANNEL_ID,
                 media=media_group
@@ -1079,20 +1091,28 @@ async def process_single_post(message, context: ContextTypes.DEFAULT_TYPE, sourc
             if source == "user":
                 await message.reply_text("✅ Фото обработано и опубликовано в канале!")
             return
-        if hasattr(message, 'video') and message.video:
+        video_attachment = message.video or (
+            message.document if message.document and (
+                message.document.mime_type or "").startswith("video/") else None
+        )
+        if video_attachment:
             logger.info(f"📹 Обработка видео")
-            video_bytes = await download_media(context.bot, message.video.file_id)
+            video_bytes = await download_media(context.bot, video_attachment.file_id)
             if not video_bytes:
                 logger.error("❌ Не удалось скачать видео")
                 stats['errors'] += 1
                 if source == "user":
                     await message.reply_text("❌ Не удалось скачать видео")
                 return
-            processed = process_video_bytes(video_bytes, title)
+            processed = await asyncio.to_thread(process_video_bytes, video_bytes, title)
             caption = text[:1024] if text else ""
+            if source == "user":
+                await send_downloadable_video(message, context.bot, processed, caption)
+            video_for_channel = BytesIO(processed.getvalue())
+            video_for_channel.name = "CHP_VM_video.mp4"
             await context.bot.send_video(
                 chat_id=TARGET_CHANNEL_ID,
-                video=BytesIO(processed.getvalue()),
+                video=video_for_channel,
                 caption=caption,
                 parse_mode="HTML",
                 width=TARGET_W,
@@ -1213,6 +1233,7 @@ async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     has_content = (
         (hasattr(message, 'photo') and bool(message.photo)) or
         (hasattr(message, 'video') and bool(message.video)) or
+        bool(message.document and (message.document.mime_type or "").startswith("video/")) or
         bool(get_text_from_message(message))
     )
     if not has_content:
