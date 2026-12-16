@@ -44,8 +44,8 @@ install_dependencies()
 import requests
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageEnhance
-from telegram import Bot, Update, InputMediaPhoto, InputMediaVideo
-from telegram.ext import Application, MessageHandler, filters, ContextTypes, CommandHandler
+from telegram import Bot, Update, InputMediaPhoto, InputMediaVideo, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, MessageHandler, filters, ContextTypes, CommandHandler, CallbackQueryHandler
 
 
 from openai import OpenAI
@@ -559,7 +559,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Команда /test - проверка подключения\n\n"
         f"🧪 <b>Тест:</b> /help_test — список тестовых команд\n\n"
         f"✅ <b>Бот работает!</b>",
-        parse_mode="HTML"
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🧵 Новости из Threads", callback_data="th:menu")]])
     )
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1254,6 +1255,120 @@ async def delayed_process_media_group(media_group_id: str, context: ContextTypes
 
 # ==================== ЗАПУСК ====================
 
+# ==================== THREADS: РУЧНОЙ ПОИСК ====================
+THREADS_ACCESS_TOKEN = os.getenv('THREADS_ACCESS_TOKEN', '').strip()
+THREADS_QUERY = os.getenv('THREADS_QUERY', 'Минск').strip() or 'Минск'
+
+
+def threads_keyboard(more=False):
+    rows = [[InlineKeyboardButton('🔍 Найти ещё 10' if more else '🔍 Начать поиск', callback_data='th:more' if more else 'th:start')]]
+    if more:
+        rows.append([InlineKeyboardButton('🔄 Новый поиск', callback_data='th:start')])
+    return InlineKeyboardMarkup(rows)
+
+
+def threads_fetch(cursor):
+    params = {'q': THREADS_QUERY, 'search_type': 'RECENT', 'limit': 25,
+              'fields': 'id,text,media_type,media_url,permalink,username,timestamp,children{id,media_type,media_url}',
+              'access_token': THREADS_ACCESS_TOKEN}
+    if cursor:
+        params['after'] = cursor
+    try:
+        r = requests.get('https://graph.threads.net/v1.0/keyword_search', params=params, timeout=30)
+        payload = r.json()
+    except (requests.RequestException, ValueError):
+        raise RuntimeError('Не удалось получить ответ Threads API. Повторите попытку.') from None
+    if not r.ok or 'error' in payload:
+        err = payload.get('error', {})
+        msg = str(err.get('message', 'Ошибка API')).replace(THREADS_ACCESS_TOKEN, '[скрыто]')
+        raise RuntimeError(f"Threads API: {err.get('code', r.status_code)} — {msg[:350]}")
+    paging = payload.get('paging') or {}
+    return payload.get('data', []), (paging.get('cursors') or {}).get('after') if paging.get('next') else None
+
+
+async def threads_menu(update, context):
+    if update.callback_query:
+        await update.callback_query.answer()
+    if not ADMIN_USER_ID or not is_admin(update) or update.effective_chat.type != 'private':
+        await update.effective_message.reply_text('⛔ Поиск доступен только администратору в личном чате.')
+        return
+    await update.effective_message.reply_text(f'🧵 Новости из Threads\nЗапрос: {THREADS_QUERY}\nСвежие публикации, по 10 за раз.', reply_markup=threads_keyboard())
+
+
+async def threads_send(bot, chat_id, post):
+    text = (post.get('text') or '').strip()
+    link = post.get('permalink') or ''
+    header = f"🧵 @{post.get('username') or 'Threads'}\n🕒 {post.get('timestamp') or 'Дата неизвестна'}\n\n"
+    suffix = f'\n\nИсточник: {link}' if link else ''
+    caption = header + text[:max(0, 950-len(header)-len(suffix))] + suffix
+    media = (post.get('children') or {}).get('data', []) if post.get('media_type') == 'CAROUSEL_ALBUM' else [post]
+    items = []
+    for item in media[:10]:
+        url = item.get('media_url')
+        kind = item.get('media_type')
+        if url and kind in ('IMAGE', 'VIDEO'):
+            cls = InputMediaVideo if kind == 'VIDEO' else InputMediaPhoto
+            items.append(cls(media=url, caption=caption if not items else None))
+    try:
+        if len(items) > 1:
+            await bot.send_media_group(chat_id, items, read_timeout=60, write_timeout=60)
+        elif items:
+            if isinstance(items[0], InputMediaVideo):
+                await bot.send_video(chat_id, items[0].media, caption=caption, read_timeout=60, write_timeout=60)
+            else:
+                await bot.send_photo(chat_id, items[0].media, caption=caption, read_timeout=60, write_timeout=60)
+        else:
+            await bot.send_message(chat_id, (header + text[:3500] + suffix)[:4096])
+            return
+    except Exception:
+        await bot.send_message(chat_id, (header + text[:3300] + suffix + '\n\n⚠️ Медиа недоступно для отправки. Откройте оригинал.')[:4096])
+        return
+    if len(header + text + suffix) > 950:
+        await bot.send_message(chat_id, (header + text[:3500] + suffix)[:4096])
+
+
+async def threads_callback(update, context):
+    cb = update.callback_query
+    if not ADMIN_USER_ID or not is_admin(update) or update.effective_chat.type != 'private':
+        await cb.answer('Только для администратора', show_alert=True)
+        return
+    await cb.answer()
+    if not THREADS_ACCESS_TOKEN:
+        await cb.message.reply_text('Добавьте THREADS_ACCESS_TOKEN в Environment Variables на Render.')
+        return
+    state = context.user_data.get('threads_search')
+    if cb.data == 'th:start' or state is None:
+        state = {'cursor': None, 'queue': [], 'seen': set(), 'done': False, 'cursors': set()}
+        context.user_data['threads_search'] = state
+    await cb.message.reply_text('⏳ Ищу публикации в Threads...')
+    sent = 0
+    try:
+        for _ in range(10):
+            if len(state['queue']) >= 10 or state['done']:
+                break
+            posts, cursor = await asyncio.to_thread(threads_fetch, state['cursor'])
+            for post in posts:
+                pid = post.get('id') or post.get('permalink')
+                if pid and pid not in state['seen']:
+                    state['seen'].add(pid)
+                    state['queue'].append(post)
+            if not cursor or cursor in state['cursors']:
+                state['done'] = True
+            else:
+                state['cursors'].add(cursor)
+                state['cursor'] = cursor
+        while state['queue'] and sent < 10:
+            await threads_send(context.bot, cb.message.chat.id, state['queue'][0])
+            state['queue'].pop(0)
+            sent += 1
+            await asyncio.sleep(0.35)
+        more = bool(state['queue']) or not state['done']
+        await cb.message.reply_text(f'✅ Отправлено: {sent} публикаций.' + ('' if more else '\nБольше результатов нет.'), reply_markup=threads_keyboard(more))
+    except Exception as e:
+        msg = str(e).replace(THREADS_ACCESS_TOKEN, '[скрыто]') if isinstance(e, RuntimeError) else 'Ошибка отправки или обработки. Попробуйте ещё раз.'
+        await cb.message.reply_text(f'⚠️ {msg}\nОтправлено: {sent}', reply_markup=threads_keyboard(True))
+
+
 async def main():
     logger.info("🚀 Бот для репоста с оформлением ЧП ВМ запускается...")
     logger.info(f"📊 Количество каналов-источников: {len(SOURCE_CHANNELS)}")
@@ -1290,6 +1405,9 @@ async def main():
         return
     # Команды
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("threads", threads_menu))
+    app.add_handler(CallbackQueryHandler(threads_menu, pattern="^th:menu$"))
+    app.add_handler(CallbackQueryHandler(threads_callback, pattern="^th:(start|more)$"))
     app.add_handler(CommandHandler("stats", stats_command))
     app.add_handler(CommandHandler("test", test_command))
     # Тестовые команды
@@ -1328,7 +1446,7 @@ async def main():
         )
         logger.info(f"⏰ Задача запланирована на {hour:02d}:{minute:02d} (UTC+{TIMEZONE_OFFSET})")
     await app.updater.start_polling(
-        allowed_updates=["channel_post", "message"],
+        allowed_updates=["channel_post", "message", "callback_query"],
         drop_pending_updates=True,
         poll_interval=1.0,
         timeout=30,
