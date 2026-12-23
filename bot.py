@@ -164,7 +164,7 @@ class FilmPage(HTMLParser):
         label=a.get('aria-label') or ''
         match=re.search(r' в ((?:[01]\d|2[0-3]):[0-5]\d), (.+)$',label)
         if name and match and name in label and a.get('data-showtime-id'):
-            self.slot=[name,*match.groups(),a.get('id',''),'']
+            self.slot=[name,*match.groups(),a.get('id',''),a.get('href') or '','']
     def handle_data(self,data):
         if self.active is not None: self.active[1]+=data+' '
         if self.slot is not None: self.slot[-1]+=data+' '
@@ -194,11 +194,13 @@ def parse_films(raw,day,today):
                and re.search(rf'(?<!\d)0?{day.day}\s+{M[day.month-1][:3]}',label.lower())
                for href,label in p.days): raise ValueError('дата не подтверждена')
     out=[]
-    for name,hour,place,anchor,text in p.rows:
+    for name,hour,place,anchor,ticket,text in p.rows:
         if hour not in text: continue
         price=re.search(r'\d+(?:[.,]\d+)?\s*BYN',text)
         url=film_url(day)
         if re.fullmatch('seance-[a-zA-Z0-9_-]+',anchor): url+='#'+anchor
+        if re.fullmatch(r'https://saleframe\.24afisha\.by/session/\d+(?:\?[^\s"]*)?',ticket):
+            url=ticket
         place=re.sub(r'^зал [^,]+, ', '',place)
         out.append([name,hour,place,price[0] if price else '',url,p.posters.get(name,'')])
     return out
@@ -206,7 +208,7 @@ movie_lock=Lock()
 def movie_day(day):
     con=sqlite3.connect(path_db,timeout=15)
     try:
-        row=con.execute('select checked,data from movies where day=?',(str(day),)).fetchone()
+        row=con.execute('select checked,data from movies_v2 where day=?',(str(day),)).fetchone()
         if row and time.time()-row[0]<900: return json.loads(row[1]),row[0]
         req=Request(film_url(day),headers={'User-Agent':'AfishaMinskBot/1.1','Accept-Language':'ru'})
         with urlopen(req,timeout=12) as res:
@@ -215,44 +217,154 @@ def movie_day(day):
         stamp=int(time.time())
         if rows:
             with con:
-                con.execute('delete from movies where day<?',(str(now().date()),))
-                con.execute('insert or replace into movies values(?,?,?)',(str(day),stamp,json.dumps(rows,ensure_ascii=False)))
+                con.execute('delete from movies_v2 where day<?',(str(now().date()),))
+                con.execute('insert or replace into movies_v2 values(?,?,?)',(str(day),stamp,json.dumps(rows,ensure_ascii=False)))
         return rows,stamp
     finally: con.close()
+CINEMA_SITES={
+    'bycard.by':('ByCard','https://bycard.by/'),
+    'afisha.relax.by':('Relax','https://afisha.relax.by/kino/'),
+    '24afisha.by':('24afisha','https://24afisha.by/')}
+def cinema_source(url):
+    host=(urlparse(url).hostname or '').removeprefix('www.')
+    return CINEMA_SITES.get(host,('KinoBest',))[0]
+
+def screening_nodes(obj):
+    if isinstance(obj,list):
+        for x in obj: yield from screening_nodes(x)
+    elif isinstance(obj,dict):
+        if 'ScreeningEvent' in str(obj.get('@type','')) or ('startDate' in obj and 'workPresented' in obj):
+            yield obj
+        for v in obj.values():
+            if isinstance(v,(dict,list)): yield from screening_nodes(v)
+
+def cinema_page(url,doc):
+    rec=doc.record(url,'cinema')
+    slots=[]
+    for event in screening_nodes(doc.schema):
+        try:
+            if any(w in str(event.get('eventStatus')) for w in ('Cancelled','Postponed','Rescheduled')): continue
+            loc=event['location']
+            if not re.search(r'\b(минск|minsk)\b',str(loc.get('address','')),re.I): continue
+            name=(event.get('workPresented') or {}).get('name') or event['name']
+            place=loc['name']
+            if not isinstance(name,str) or not isinstance(place,str) or not place or not name: continue
+            raw=event['startDate']
+            if not re.search(r'[T ]\d\d:\d\d',raw): continue
+            dt=datetime.fromisoformat(raw)
+            if dt.tzinfo: dt=dt.astimezone(TZ)
+            offer=event.get('offers',{})
+            if isinstance(offer,list): offer=offer[0] if offer else {}
+            price=''
+            if isinstance(offer,dict) and offer.get('priceCurrency')=='BYN' and re.fullmatch(r'\d+([.,]\d+)?',str(offer.get('price'))):
+                price=str(offer['price'])+' BYN'
+            slots.append([str(dt.date()),name,dt.strftime('%H:%M'),place,price,url,rec['photo']])
+        except (KeyError,ValueError,TypeError,AttributeError): continue
+    return slots,rec
+
+def read_cinema(host):
+    label,root=CINEMA_SITES[host]
+    rows=[]
+    pages=[]
+    errors=0
+    try:
+        base,doc=sources.get(root,host)
+        links=[]
+        for href,title in doc.links.items():
+            url=sources.urldefrag(sources.urljoin(base,href))[0]
+            if not sources.allowed(url,host) or url==base or len(url)>400: continue
+            path=urlparse(url).path.lower()
+            if host=='afisha.relax.by':
+                if not re.search(r'/kino/\d+[^/]*/minsk',path): continue
+            elif not re.search('film|movie|kino|cinema|кино|фильм',path+' '+title.lower()): continue
+            links.append(url)
+        def add(url,page):
+            slots,r=cinema_page(url,page)
+            rows.extend(slots)
+            if not slots and re.search(r'минск|minsk',r['text'],re.I) and re.search(r'\d\d:\d\d',r['text']):
+                pages.append(r)
+        add(base,doc)
+        for link in list(dict.fromkeys(links))[:6]:
+            try:
+                time.sleep(.4)
+                add(*sources.get(link,host))
+            except Exception: errors+=1
+        status=f'ошибок загрузки {errors}' if errors else ''
+    except Exception as e:
+        status='HTTP '+str(e.code) if isinstance(e,HTTPError) else type(e).__name__
+    return rows,pages,status
+
+cinema_cache=None
+def direct_cinema():
+    global cinema_cache
+    if cinema_cache and time.time()-cinema_cache[0]<900: return cinema_cache
+    stamp=int(time.time())
+    rows=[]
+    texts=[]
+    info={}
+    with ThreadPoolExecutor(3) as executor:
+        for host,(slots,pages,status) in zip(CINEMA_SITES,executor.map(read_cinema,CINEMA_SITES)):
+            rows.extend(slots)
+            texts.extend(pages)
+            info[CINEMA_SITES[host][0]]=status
+    if texts and env('DEEPSEEK_API_KEY'):
+        for i in range(0,len(texts),7):
+            try:
+                for x in extract(texts[i:i+7],now().date()):
+                    if x['c']==1 and x['hour'] and x['start']==x['end']:
+                        rows.append([x['start'],x['title'],x['hour'],x['place'],x['price'],x['url'],x['photo']])
+            except Exception:
+                for page in texts[i:i+7]: info[cinema_source(page['url'])]='ошибка разбора текста'
+    cinema_cache=(stamp,rows,info)
+    return cinema_cache
+
 def movies(a,b):
     found={}
     errors=[]
     count=total=0
     with movie_lock:
+        checked,direct,info=direct_cinema()
+        stats={k:0 for k in [*info,'KinoBest']}
         for i in range((b-a).days+1):
             day=a+i*D
-            try: rows,stamp=movie_day(day)
+            unique={}
+            def add(slot,stamp,provider):
+                name,hour,place,price,url,photo=slot
+                key=(norm(name),hour,norm(place))
+                if key not in unique:
+                    unique[key]=(day,hour,place,name,price,url,photo,stamp,provider)
+                    stats[provider]+=1
+            for row in direct:
+                if row[0]==str(day): add(row[1:],checked,cinema_source(row[5]))
+            reason='нет распознанных сеансов'
+            try:
+                rows,stamp=movie_day(day)
+                for slot in rows: add(slot,stamp,'KinoBest')
             except Exception as e:
                 reason='HTTP '+str(e.code) if isinstance(e,HTTPError) else 'дата не подтверждена' if isinstance(e,ValueError) else 'ошибка загрузки'
+            if not unique:
                 errors.append(day.strftime('%d.%m')+' '+reason)
                 continue
-            if not rows:
-                errors.append(day.strftime('%d.%m')+' нет распознанных сеансов')
-                continue
             count+=1
-            for name,hour,place,price,url,photo in rows:
-                key=norm(name)
-                found.setdefault(key,[]).append((day,hour,place,name,price,url,photo,stamp))
+            for slot in unique.values():
+                found.setdefault(norm(slot[3]),[]).append(slot)
                 total+=1
+    summary='\n'.join(f'{k} · {v}'+(' · '+info[k] if info.get(k) else '') for k,v in stats.items())
     clock=now()
     items=[]
     for slots in found.values():
         future=sorted(set(s for s in slots if (s[0],s[1])>(clock.date(),clock.strftime('%H:%M'))))
         if not future: continue
-        day,hour,place,name,price,url,photo,stamp=future[0]
+        day,hour,place,name,price,url,photo,stamp,provider=min(future,key=lambda x:(x[8]=='KinoBest',x[0],x[1]))
+        credit=provider+(' · билеты 24afisha' if url.startswith('https://saleframe.24afisha.by/') else '')
         more=sorted({s[1] for s in future if s[0]==day and s[2]==place and s[1]!=hour})
         note='Другие сеансы здесь в этот день · '+', '.join(more[:5]) if more else ''
         items.append(dict(c=1,title=name,place=place,hour=hour,price=price,url=url,photo=photo,
             dates=fmt(day),start=str(day),end=str(day),checked=stamp,note=note,
-            quote=f'KinoBest · Минск · {fmt(day)} · {name} · {place} · {hour} · {price}',
+            quote=f'{credit} · Минск · {fmt(day)} · {name} · {place} · {hour} · {price}',
             key=re.sub(r'[^а-яa-z0-9]','',norm(name))+'|'+str(day)))
     items.sort(key=lambda x:(x['start'],x['hour'],x['title']))
-    return items,count,total,errors
+    return items,count,total,errors,summary
 
 def search(c,a,b):
     cinema=None
@@ -309,7 +421,7 @@ def init(path):
     path_db=path
     db=sqlite3.connect(path,isolation_level=None)
     db.executescript("""
-    CREATE TABLE IF NOT EXISTS movies(day TEXT PRIMARY KEY,checked INTEGER,data TEXT);
+    CREATE TABLE IF NOT EXISTS movies_v2(day TEXT PRIMARY KEY,checked INTEGER,data TEXT);
     CREATE TABLE IF NOT EXISTS pages(url TEXT PRIMARY KEY,sig TEXT,parsed INTEGER,checked INTEGER);
     CREATE TABLE IF NOT EXISTS catalog(url TEXT,k TEXT,cat INTEGER,until TEXT,checked INTEGER,data TEXT,PRIMARY KEY(url,k));
     CREATE TABLE IF NOT EXISTS scans(id INTEGER PRIMARY KEY,stamp INTEGER,msg TEXT);
@@ -328,7 +440,7 @@ def pairs(btn): return [btn[i:i+2] for i in range(0,len(btn),2)]
 home=[('🏠 Меню','home')]
 esc=html.escape
 def menu(u):
-    send(u,'<b>Афиша Минска</b> · редакция\nКанал '+esc(channel),[
+    send(u,'<b>Афиша Минска</b> · Cinema 2.0\nКанал '+esc(channel),[
         [('🔎 Начать поиск сейчас','cats')],[('📝 Черновики','list 0'),('📚 История','history')],
         [('🕒 Автоматизация','rules')],[('📊 База и источники','status')],[('Проверить канал','check')]])
 def categories(u,auto=False):
@@ -422,7 +534,8 @@ def finish(key,f):
     items,count,total,*extra=f.result()
     report=f'{C[c]} · {span(a,b)}\nСтраниц {count} · кандидатов {total} · прошли фильтры {len(items)}'
     if extra:
-        report=f'🎬 Минск · {span(a,b)}\nKinoBest · дней с расписанием {count} из {(b-a).days+1} · сеансов {total} · фильмов с предстоящими показами {len(items)}'
+        report=f'🎬 Минск · {span(a,b)}\nДней с расписанием {count} из {(b-a).days+1} · сеансов {total} · фильмов с предстоящими показами {len(items)}'
+        report+='\nСеансы после удаления повторов\n'+extra[1]
         if extra[0]: report+='\n'+', '.join(extra[0])
         if not items: return send(u,report+'\nДоступных сеансов в полученных данных нет.',[home])
     elif c==1: report=f'🎬 Кино · {span(a,b)} · из общей базы {len(items)} фильмов'
@@ -580,7 +693,7 @@ def main():
     init(env('DB_PATH','afisha.db'))
     start_scan()
     offset=0
-    logging.warning('Афиша запущена')
+    logging.warning('Афиша запущена · Cinema 2.0')
     while True:
         try:
             maintain()
